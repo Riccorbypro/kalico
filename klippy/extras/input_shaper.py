@@ -15,9 +15,12 @@ class InputShaperParams:
     def __init__(self, axis, config):
         self.axis = axis
         self.shapers = {s.name: s.init_func for s in shaper_defs.INPUT_SHAPERS}
+        self.smoothers = {
+            s.name: s.init_func for s in shaper_defs.INPUT_SMOOTHERS
+        }
         shaper_type = config.get("shaper_type", "mzv")
         self.shaper_type = config.get("shaper_type_" + axis, shaper_type)
-        if self.shaper_type not in self.shapers:
+        if not self._supports(self.shaper_type):
             raise config.error(
                 "Unsupported shaper type: %s" % (self.shaper_type,)
             )
@@ -27,27 +30,43 @@ class InputShaperParams:
             minval=0.0,
             maxval=1.0,
         )
-        self.shaper_freq = config.getfloat(
-            "shaper_freq_" + axis, 0.0, minval=0.0
-        )
+        # Both options can be present after SAVE_CONFIG changes shaper type.
+        # A saved value for the selected type takes priority over the alias.
+        freq = config.getfloat("shaper_freq_" + axis, None, minval=0.0)
+        smooth_freq = config.getfloat("smoother_freq_" + axis, None, minval=0.0)
+        self.shaper_freq = self._select_freq(freq, smooth_freq, 0.0)
+
+    def _supports(self, name):
+        return name in self.shapers or name in self.smoothers
+
+    def _select_freq(self, freq, smooth_freq, default):
+        if self.shaper_type in self.smoothers:
+            freq, smooth_freq = smooth_freq, freq
+        if freq is not None:
+            return freq
+        return default if smooth_freq is None else smooth_freq
 
     def update(self, gcmd):
         axis = self.axis.upper()
-        self.damping_ratio = gcmd.get_float(
-            "DAMPING_RATIO_" + axis, self.damping_ratio, minval=0.0, maxval=1.0
-        )
-        self.shaper_freq = gcmd.get_float(
-            "SHAPER_FREQ_" + axis, self.shaper_freq, minval=0.0
-        )
         shaper_type = gcmd.get("SHAPER_TYPE", None)
         if shaper_type is None:
             shaper_type = gcmd.get("SHAPER_TYPE_" + axis, self.shaper_type)
-        if shaper_type.lower() not in self.shapers:
+        shaper_type = shaper_type.lower()
+        if not self._supports(shaper_type):
             raise gcmd.error("Unsupported shaper type: %s" % (shaper_type,))
-        self.shaper_type = shaper_type.lower()
+        freq = gcmd.get_float("SHAPER_FREQ_" + axis, None, minval=0.0)
+        smooth_freq = gcmd.get_float("SMOOTHER_FREQ_" + axis, None, minval=0.0)
+        damping_ratio = gcmd.get_float(
+            "DAMPING_RATIO_" + axis, self.damping_ratio, minval=0.0, maxval=1.0
+        )
+        self.shaper_type = shaper_type
+        self.shaper_freq = self._select_freq(
+            freq, smooth_freq, self.shaper_freq
+        )
+        self.damping_ratio = damping_ratio
 
     def get_shaper(self):
-        if not self.shaper_freq:
+        if not self.shaper_freq or self.shaper_type in self.smoothers:
             A, T = shaper_defs.get_none_shaper()
         else:
             A, T = self.shapers[self.shaper_type](
@@ -55,11 +74,24 @@ class InputShaperParams:
             )
         return len(A), A, T
 
+    def get_smoother(self):
+        if not self.shaper_freq or self.shaper_type not in self.smoothers:
+            return None
+        coeffs, smooth_time = self.smoothers[self.shaper_type](
+            self.shaper_freq, self.damping_ratio, normalize_coeffs=False
+        )
+        return len(coeffs), coeffs, smooth_time
+
     def get_status(self):
+        freq_key = (
+            "smoother_freq"
+            if self.shaper_type in self.smoothers
+            else "shaper_freq"
+        )
         return collections.OrderedDict(
             [
                 ("shaper_type", self.shaper_type),
-                ("shaper_freq", "%.3f" % (self.shaper_freq,)),
+                (freq_key, "%.3f" % (self.shaper_freq,)),
                 ("damping_ratio", "%.6f" % (self.damping_ratio,)),
             ]
         )
@@ -70,6 +102,7 @@ class AxisInputShaper:
         self.axis = axis
         self.params = InputShaperParams(axis, config)
         self.n, self.A, self.T = self.params.get_shaper()
+        self.smoother = self.params.get_smoother()
         self.saved = None
 
     def get_name(self):
@@ -81,15 +114,19 @@ class AxisInputShaper:
     def update(self, gcmd):
         self.params.update(gcmd)
         self.n, self.A, self.T = self.params.get_shaper()
+        self.smoother = self.params.get_smoother()
 
     def set_shaper_kinematics(self, sk):
         ffi_main, ffi_lib = chelper.get_ffi()
-        success = (
-            ffi_lib.input_shaper_set_shaper_params(
+        if self.smoother is None:
+            result = ffi_lib.input_shaper_set_shaper_params(
                 sk, self.axis.encode(), self.n, self.A, self.T
             )
-            == 0
-        )
+        else:
+            result = ffi_lib.input_shaper_set_smoother_params(
+                sk, self.axis.encode(), *self.smoother
+            )
+        success = result == 0
         if not success:
             self.disable_shaping()
             ffi_lib.input_shaper_set_shaper_params(
@@ -98,16 +135,17 @@ class AxisInputShaper:
         return success
 
     def disable_shaping(self):
-        if self.saved is None and self.n:
-            self.saved = (self.n, self.A, self.T)
+        if self.saved is None and (self.n or self.smoother is not None):
+            self.saved = (self.n, self.A, self.T, self.smoother)
         A, T = shaper_defs.get_none_shaper()
         self.n, self.A, self.T = len(A), A, T
+        self.smoother = None
 
     def enable_shaping(self):
         if self.saved is None:
             # Input shaper was not disabled
             return
-        self.n, self.A, self.T = self.saved
+        self.n, self.A, self.T, self.smoother = self.saved
         self.saved = None
 
     def report(self, gcmd):

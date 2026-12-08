@@ -18,7 +18,9 @@ MAX_SHAPER_FREQ = 150.0
 
 TEST_DAMPING_RATIOS = [0.075, 0.1, 0.15]
 
-AUTOTUNE_SHAPERS = ["zv", "mzv", "ei", "2hump_ei", "3hump_ei"]
+AUTOTUNE_SHAPERS = ["zv", "mzv", "ei", "2hump_ei", "3hump_ei"] + [
+    cfg.name for cfg in shaper_defs.INPUT_SMOOTHERS
+]
 
 ######################################################################
 # Frequency response calculation and shaper auto-tuning
@@ -78,10 +80,81 @@ CalibrationResult = collections.namedtuple(
 )
 
 
+def step_response(np, t, omega, damping_ratio):
+    t = np.maximum(t, 0.0)
+    omega = np.swapaxes(np.array(omega, ndmin=2), 0, 1)
+    damping = damping_ratio * omega
+    omega_d = omega * math.sqrt(1.0 - damping_ratio**2)
+    phase = math.acos(damping_ratio)
+    return 1.0 - np.exp((-damping * t)) * np.sin((omega_d * t) + phase) * (
+        1.0 / math.sin(phase)
+    )
+
+
+def step_response_min_velocity(damping_ratio):
+    d2 = damping_ratio * damping_ratio
+    d_r = damping_ratio / math.sqrt(1.0 - d2)
+    # Analytical formula for the minimum was obtained using Maxima system
+    t = 0.5 * math.atan2(2.0 * d2, (2.0 * d2 - 1.0) * d_r) + math.pi
+    phase = math.acos(damping_ratio)
+    v = math.exp(-d_r * t) * (d_r * math.sin(t + phase) - math.cos(t + phase))
+    return v
+
+
+def estimate_smoother(np, smoother, test_damping_ratio, test_freqs):
+    C, t_sm = smoother[0], smoother[1]
+    hst = t_sm * 0.5
+
+    test_freqs = np.asarray(test_freqs)
+
+    t_start = -t_sm
+    t_end = hst + np.maximum(1.5 / test_freqs[test_freqs > 0.0], 2.0 * t_sm)
+    n_t = 1000
+    unity_range = np.linspace(0.0, 1.0, n_t)
+    time = (t_end[:, np.newaxis] - t_start) * unity_range + t_start
+    dt = (time[:, -1] - time[:, 0]) / n_t
+    tau = np.copy(time)
+    tau[time > hst] = 0.0
+    tau[time < -hst] = 0.0
+
+    w = np.zeros(shape=tau.shape)
+    for c in C[::-1]:
+        w = w * tau + c
+    w[time > hst] = 0.0
+    w[time < -hst] = 0.0
+    norms = (w * dt[:, np.newaxis]).sum(axis=-1)
+
+    min_v = -step_response_min_velocity(test_damping_ratio)
+
+    omega = 2.0 * math.pi * test_freqs[test_freqs > 0.0]
+
+    wm = np.count_nonzero(time < -hst, axis=-1).min()
+    wp = np.count_nonzero(time <= hst, axis=-1).max()
+
+    def get_windows(m, wl):
+        nrows = m.shape[-1] - wl + 1
+        n = m.strides[-1]
+        return np.lib.stride_tricks.as_strided(
+            m, shape=(m.shape[0], nrows, wl), strides=(m.strides[0], n, n)
+        )
+
+    s_r = step_response(np, time, omega, test_damping_ratio)
+    w_dt = w[:, wm:wp] * (np.reciprocal(norms) * dt)[:, np.newaxis]
+    response = np.einsum("ijk,ik->ij", get_windows(s_r, wp - wm), w_dt[:, ::-1])
+    velocity = (response[:, 1:] - response[:, :-1]) / (omega * dt)[
+        :, np.newaxis
+    ]
+    res = np.zeros(shape=test_freqs.shape)
+    res[test_freqs > 0.0] = -velocity.min(axis=-1) / min_v
+    res[test_freqs <= 0.0] = 1.0
+    return res
+
+
 class ShaperCalibrate:
     def __init__(self, printer):
         self.printer = printer
         self.error = printer.command_error if printer else Exception
+        self._smoother_integrals_cache = {}
         try:
             self.numpy = importlib.import_module("numpy")
         except ImportError:
@@ -227,6 +300,9 @@ class ShaperCalibrate:
         self, shaper, test_damping_ratio, freq_bins, psd
     ):
         vals = self._estimate_shaper(shaper, test_damping_ratio, freq_bins)
+        return self._remaining_vibration_ratio(vals, psd), vals
+
+    def _remaining_vibration_ratio(self, vals, psd):
         # The input shaper can only reduce the amplitude of vibrations by
         # SHAPER_VIBRATION_REDUCTION times, so all vibrations below that
         # threshold can be igonred
@@ -235,7 +311,7 @@ class ShaperCalibrate:
             vals * psd - vibr_threshold, 0
         ).sum()
         all_vibrations = self.numpy.maximum(psd - vibr_threshold, 0).sum()
-        return (remaining_vibrations / all_vibrations, vals)
+        return remaining_vibrations / all_vibrations
 
     def _get_shaper_smoothing(self, shaper, accel=5000, scv=5.0):
         half_accel = accel * 0.5
@@ -259,6 +335,48 @@ class ShaperCalibrate:
         offset_180 *= inv_D
         return max(offset_90, offset_180)
 
+    def _calc_smoother_integrals(self, smoother):
+        # The smoothing offsets are linear in the accel- and scv-dependent
+        # terms, so the smoother geometry integrals below depend only on the
+        # smoother itself. Compute them once and cache, since find_max_accel
+        # evaluates the smoothing for many accel values of the same smoother.
+        cache_key = (smoother[1], tuple(smoother[0]))
+        cached = self._smoother_integrals_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        np = self.numpy
+        trapezoid = getattr(np, "trapezoid", None) or np.trapz
+        C, t_sm = smoother
+        hst = 0.5 * t_sm
+        t, dt = np.linspace(-hst, hst, 100, retstep=True)
+        w = np.zeros(shape=t.shape)
+        for c in C[::-1]:
+            w = w * (-t) + c
+        w *= 1.0 / trapezoid(w, dx=dt)
+        t -= trapezoid(t * w, dx=dt)
+        tw = t * w
+        t2w = t * tw
+        pos = t >= 0
+        neg = t < 0
+        integrals = (
+            trapezoid(t2w, dx=dt),  # full-range int(t^2 w), for offset_180
+            trapezoid(tw[pos], dx=dt),  # int_{t>=0}(t w)
+            trapezoid(t2w[pos], dx=dt),  # int_{t>=0}(t^2 w)
+            trapezoid(tw[neg], dx=dt),  # int_{t<0}(t w)
+            trapezoid(t2w[neg], dx=dt),  # int_{t<0}(t^2 w)
+        )
+        self._smoother_integrals_cache[cache_key] = integrals
+        return integrals
+
+    def _get_smoother_smoothing(self, smoother, accel=5000, scv=5.0):
+        i_180, jp1, jp2, jn1, jn2 = self._calc_smoother_integrals(smoother)
+        half_accel = accel * 0.5
+        offset_180 = half_accel * i_180
+        offset_90_x = scv * jp1 + half_accel * jp2
+        offset_90_y = scv * jn1 - half_accel * jn2
+        offset_90 = math.sqrt(offset_90_x**2 + offset_90_y**2)
+        return max(offset_90, abs(offset_180))
+
     def fit_shaper(
         self,
         shaper_cfg,
@@ -272,6 +390,7 @@ class ShaperCalibrate:
     ):
         np = self.numpy
 
+        scv = 5.0 if scv is None else scv
         damping_ratio = damping_ratio or shaper_defs.DEFAULT_DAMPING_RATIO
         test_damping_ratios = test_damping_ratios or TEST_DAMPING_RATIOS
 
@@ -293,25 +412,46 @@ class ShaperCalibrate:
         psd = calibration_data.psd_sum[freq_bins <= max_freq]
         freq_bins = freq_bins[freq_bins <= max_freq]
 
+        is_smoother = isinstance(shaper_cfg, shaper_defs.InputSmootherCfg)
+        smoothing = (
+            self._get_smoother_smoothing
+            if is_smoother
+            else self._get_shaper_smoothing
+        )
+        if is_smoother:
+            # The response scales with frequency. Fit using a normalized
+            # response once per damping ratio, like bleeding-edge-v2.
+            norm_freqs = np.arange(0.0, 10.0, 0.01)
+            norm_shape = shaper_cfg.init_func(1.0, damping_ratio)
+            responses = [
+                estimate_smoother(np, norm_shape, dr, norm_freqs)
+                for dr in test_damping_ratios
+            ]
         best_res = None
         results = []
         for test_freq in test_freqs[::-1]:
             shaper_vibrations = 0.0
             shaper_vals = np.zeros(shape=freq_bins.shape)
             shaper = shaper_cfg.init_func(test_freq, damping_ratio)
-            shaper_smoothing = self._get_shaper_smoothing(shaper, scv=scv)
+            shaper_smoothing = smoothing(shaper, scv=scv)
             if max_smoothing and shaper_smoothing > max_smoothing and best_res:
                 return best_res
             # Exact damping ratio of the printer is unknown, pessimizing
             # remaining vibrations over possible damping values
-            for dr in test_damping_ratios:
-                vibrations, vals = self._estimate_remaining_vibrations(
-                    shaper, dr, freq_bins, psd
-                )
+            for i, dr in enumerate(test_damping_ratios):
+                if is_smoother:
+                    vals = np.interp(
+                        freq_bins, norm_freqs * test_freq, responses[i]
+                    )
+                    vibrations = self._remaining_vibration_ratio(vals, psd)
+                else:
+                    vibrations, vals = self._estimate_remaining_vibrations(
+                        shaper, dr, freq_bins, psd
+                    )
                 shaper_vals = np.maximum(shaper_vals, vals)
                 if vibrations > shaper_vibrations:
                     shaper_vibrations = vibrations
-            max_accel = self.find_shaper_max_accel(shaper, scv)
+            max_accel = self.find_shaper_max_accel(shaper, scv, smoothing)
             # The score trying to minimize vibrations, but also accounting
             # the growth of smoothing. The formula itself does not have any
             # special meaning, it simply shows good results on real user data
@@ -358,14 +498,14 @@ class ShaperCalibrate:
                 right = middle
         return left
 
-    def find_shaper_max_accel(self, shaper, scv):
+    def find_shaper_max_accel(self, shaper, scv, smoothing=None):
+        smoothing = smoothing or self._get_shaper_smoothing
         # Just some empirically chosen value which produces good projections
         # for max_accel without much smoothing
         TARGET_SMOOTHING = 0.12
         max_accel = self._bisect(
             lambda test_accel: (
-                self._get_shaper_smoothing(shaper, test_accel, scv)
-                <= TARGET_SMOOTHING
+                smoothing(shaper, test_accel, scv) <= TARGET_SMOOTHING
             )
         )
         return max_accel
@@ -385,7 +525,9 @@ class ShaperCalibrate:
         best_shaper = None
         all_shapers = []
         shapers = shapers or AUTOTUNE_SHAPERS
-        for shaper_cfg in shaper_defs.INPUT_SHAPERS:
+        for shaper_cfg in (
+            shaper_defs.INPUT_SHAPERS + shaper_defs.INPUT_SMOOTHERS
+        ):
             if shaper_cfg.name not in shapers:
                 continue
             shaper = self.background_process_exec(
@@ -437,8 +579,14 @@ class ShaperCalibrate:
             self.save_params(configfile, "y", shaper_name, shaper_freq)
         else:
             configfile.set("input_shaper", "shaper_type_" + axis, shaper_name)
+            is_smoother = any(
+                cfg.name == shaper_name for cfg in shaper_defs.INPUT_SMOOTHERS
+            )
+            frequency_option = (
+                "smoother_freq_" if is_smoother else "shaper_freq_"
+            )
             configfile.set(
-                "input_shaper", "shaper_freq_" + axis, "%.1f" % (shaper_freq,)
+                "input_shaper", frequency_option + axis, "%.1f" % (shaper_freq,)
             )
 
     def apply_params(self, input_shaper, axis, shaper_name, shaper_freq):
