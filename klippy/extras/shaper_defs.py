@@ -6,11 +6,18 @@
 import collections
 import math
 
+# Preset smoothers ported from Kalico bleeding-edge-v2.
+
 SHAPER_VIBRATION_REDUCTION = 20.0
 DEFAULT_DAMPING_RATIO = 0.1
 
 InputShaperCfg = collections.namedtuple(
     "InputShaperCfg", ("name", "init_func", "min_freq")
+)
+
+
+InputSmootherCfg = collections.namedtuple(
+    "InputSmootherCfg", ("name", "init_func", "min_freq")
 )
 
 
@@ -111,4 +118,146 @@ INPUT_SHAPERS = [
     InputShaperCfg("ei", get_ei_shaper, min_freq=29.0),
     InputShaperCfg("2hump_ei", get_2hump_ei_shaper, min_freq=39.0),
     InputShaperCfg("3hump_ei", get_3hump_ei_shaper, min_freq=48.0),
+]
+
+
+def init_smoother(coeffs, smooth_time, normalize_coeffs):
+    if not normalize_coeffs:
+        return (list(reversed(coeffs)), smooth_time)
+    inv_t_sm = inv_t_sm_n = 1.0 / smooth_time
+    n = len(coeffs)
+    c = [0] * n
+    for i in range(n - 1, -1, -1):
+        c[n - i - 1] = coeffs[i] * inv_t_sm_n
+        inv_t_sm_n *= inv_t_sm
+    return (c, smooth_time)
+
+
+# Input smoother is a polynomial function w(t) which is convolved with the input
+# trajectory x(t) as x_sm(T) = integral(x(t) * w(T-t) * dt, t=[T-T_sm...T+T_sm])
+# to obtain a modified trajectory which has low residual vibrations in a certain
+# frequency range. Similar to discrete input shapers, the amplitude of residual
+# vibrations of a step input signal can be calculated as
+# *) V_c = integral(exp(-zeta * omega * t) * cos(omega_d * t) *
+#                   * w(T_sm/2 - t) * dt, t=[0...T_sm])
+# *) V_s = integral(exp(-zeta * omega * t) * sin(omega_d * t) *
+#                   * w(T_sm/2 - t) * dt, t=[0...T_sm])
+# *) V = sqrt(V_c^2 + V_s^)
+#
+# The input smoothers defined below were calculated and optimized in the Maxima
+# algebra system by calculating V(w, T_sm, omega, zeta) in a closed form for
+# several (depending on smoother) omega_i, zeta_i pairs and optimizing T_sm,
+# omega_i, and zeta_i in order to obtain a polynomial w(t) with a minimal T_sm
+# such that w(t) >= 0 and V(omega) <= 0.05 in a certain frequency range.
+#
+# Additional constraints that were enforced for w(t) during optimization:
+# *) integral(w(t) * dt, t=[-T_sm/2...T_sm/2]) = 1
+# *) w(-T_sm/2) = w(T_sm/2) = 0
+# The first condition ensures unity norm of w(t) and the second one makes the
+# input smoothers usable as extruder smoothers (for the ease of synchronization
+# of the extruder with the toolhead motion).
+
+
+def get_zv_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -118.4265334338076,
+        5.861885495127615,
+        29.52796003014231,
+        -1.465471373781904,
+        0.01966833207740377,
+    ]
+    return init_smoother(coeffs, 0.8025 / shaper_freq, normalize_coeffs)
+
+
+def get_mzv_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -1906.717580206364,
+        125.8892756660212,
+        698.0200035767849,
+        -37.75923018121473,
+        -62.18762409216703,
+        1.57172781617736,
+        1.713117990217123,
+    ]
+    return init_smoother(coeffs, 0.95625 / shaper_freq, normalize_coeffs)
+
+
+def get_ei_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -1797.048868963208,
+        120.5310596109878,
+        669.6653197989012,
+        -35.71975707450795,
+        -62.49388325512682,
+        1.396748042940248,
+        1.848276903900512,
+    ]
+    return init_smoother(coeffs, 1.06625 / shaper_freq, normalize_coeffs)
+
+
+def get_2hump_ei_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -22525.88434486782,
+        2524.826047114184,
+        10554.22832043971,
+        -1051.778387878068,
+        -1475.914693073253,
+        121.2177946817349,
+        57.95603221424528,
+        -4.018706414213658,
+        0.8375784787864095,
+    ]
+    return init_smoother(coeffs, 1.14875 / shaper_freq, normalize_coeffs)
+
+
+def get_si_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -6186.76006449789,
+        1206.747198930197,
+        2579.985143622855,
+        -476.8554763069169,
+        -295.546608490564,
+        52.69679971161049,
+        4.234582468800491,
+        -2.226157642004671,
+        1.267781046297883,
+    ]
+    return init_smoother(coeffs, 1.245 / shaper_freq, normalize_coeffs)
+
+
+def get_zvd_ei_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    coeffs = [
+        -18835.07746719777,
+        1914.349309746547,
+        8786.608981369287,
+        -807.3061869131075,
+        -1209.429748155012,
+        96.48879052981883,
+        43.1595785340444,
+        -3.577268915175282,
+        1.083220648523371,
+    ]
+    return init_smoother(coeffs, 1.475 / shaper_freq, normalize_coeffs)
+
+
+# min_freq for each smoother is chosen to have projected max_accel ~= 1000
+INPUT_SMOOTHERS = [
+    InputSmootherCfg("smooth_zv", get_zv_smoother, min_freq=18.0),
+    InputSmootherCfg("smooth_mzv", get_mzv_smoother, min_freq=20.0),
+    InputSmootherCfg("smooth_ei", get_ei_smoother, min_freq=21.0),
+    InputSmootherCfg("smooth_2hump_ei", get_2hump_ei_smoother, min_freq=21.5),
+    InputSmootherCfg("smooth_zvd_ei", get_zvd_ei_smoother, min_freq=26.0),
+    InputSmootherCfg("smooth_si", get_si_smoother, min_freq=21.5),
 ]
