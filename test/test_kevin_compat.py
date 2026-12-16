@@ -12,21 +12,47 @@ from klippy.toolhead import ToolHead
 
 
 @pytest.mark.parametrize(
-    "disabled,connected,attempts,wake,messages",
+    "policy,state,disconnected,connects,attempts,wake,messages",
     [
-        pytest.param(True, False, 0, 9e99, 0, id="disabled-never-connects"),
-        pytest.param(False, True, 1, 9e99, 1, id="enabled-success-stops-timer"),
-        pytest.param(False, False, 1, 12.12, 0, id="enabled-failure-retries"),
+        pytest.param("true", "standby", True, False, 0, 9e99, 0, id="disabled"),
+        pytest.param("false", "printing", True, True, 1, 9e99, 1, id="enabled"),
+        pytest.param("false", "standby", True, False, 1, 12.12, 0, id="retry"),
+        pytest.param(
+            "printing", "printing", True, True, 0, 12.12, 0, id="printing"
+        ),
+        pytest.param(
+            "printing", "paused", True, True, 0, 12.12, 0, id="paused"
+        ),
+        pytest.param(
+            "printing", "complete", True, True, 1, 9e99, 1, id="complete"
+        ),
+        pytest.param(
+            "printing", None, True, True, 1, 9e99, 1, id="no-print-stats"
+        ),
+        pytest.param(
+            "false", "standby", False, True, 0, 9e99, 0, id="connected"
+        ),
     ],
 )
-def test_reconnect_policy(disabled, connected, attempts, wake, messages):
+def test_reconnect_policy(
+    policy, state, disconnected, connects, attempts, wake, messages
+):
     board = mcu.MCU.__new__(mcu.MCU)
-    board.no_reconnect = disabled
+    board.no_reconnect = policy
+    board.non_critical_disconnected = disconnected
+    print_stats = (
+        None
+        if state is None
+        else SimpleNamespace(get_status=lambda _: {"state": state})
+    )
+    board._printer = SimpleNamespace(
+        lookup_object=lambda name, default: print_stats
+    )
     board._reactor = SimpleNamespace(NEVER=9e99)
     board._name = "cartographer"
     board.reconnect_interval = 2.12
     calls, notifications = [], []
-    board.recon_mcu = lambda: calls.append("connect") or connected
+    board.recon_mcu = lambda: calls.append("connect") or connects
     board.gcode = SimpleNamespace(
         respond_info=lambda message, **kw: notifications.append(message)
     )
